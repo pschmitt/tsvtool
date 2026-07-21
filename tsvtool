@@ -1,0 +1,1421 @@
+#!/usr/bin/env -S uv run --script --quiet
+# /// script
+# requires-python = ">=3.9"
+# dependencies = [
+#   "regex",
+#   "wcwidth",
+#   "rich",
+#   "rich-argparse",
+#   "pyyaml",
+#   "tomli",
+#   "tomli-w",
+# ]
+# ///
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from collections.abc import Mapping as MappingABC
+from dataclasses import dataclass
+from typing import List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
+
+import regex as re
+import wcwidth
+import yaml
+from rich.color import ColorParseError
+from rich.console import Console
+from rich.style import Style
+from rich.text import Text
+from rich_argparse import RichHelpFormatter
+
+try:
+    import tomllib  # type: ignore[attr-defined]
+except ModuleNotFoundError:  # pragma: no cover - fallback for Python < 3.11
+    import tomli as tomllib  # type: ignore
+
+import tomli_w
+
+TOMLDecodeError = getattr(tomllib, "TOMLDecodeError", ValueError)
+STRUCTURED_FORMATS = {"json", "yaml", "toml"}
+Cell = Union[str, Text]
+
+ANSI_CSI_RE = re.compile(r"\x1B[@-_][0-?]*[ -/]*[@-~]")
+ANSI_OSC8_RE = re.compile(r"\x1B]8;;.*?(?:\x07|\x1B\\)")
+MULTISPACE_BOUNDARY_RE = re.compile(r"\s{2,}")
+
+COLUMN_STYLES: Sequence[Style] = (
+    Style(color="cyan"),
+    Style(color="green"),
+    Style(color="magenta"),
+    Style(color="white"),
+    Style(color="yellow"),
+    Style(color="blue"),
+    Style(color="bright_black"),
+    Style(color="red"),
+)
+
+NA_STYLE = Style(italic=True)
+RED_STYLE = Style(color="red", bold=True)
+HEADER_STYLE = Style(bold=True)
+BOLD_YELLOW_STYLE = Style(color="yellow", bold=True)
+
+ZEBRA_COLOR_MAP = {
+    "black": "grey11",
+    "red": "red3",
+    "green": "green3",
+    "yellow": "gold3",
+    "blue": "blue3",
+    "magenta": "magenta3",
+    "cyan": "cyan3",
+    "white": "grey89",
+    "dimblack": "#1c1c1c",
+    "dimred": "#5f0000",
+    "dimgreen": "#005f00",
+    "dimyellow": "#875f00",
+    "dimblue": "#00005f",
+    "dimmagenta": "#875f87",
+    "dimcyan": "#005f5f",
+    "dimwhite": "#d0d0d0",
+}
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI escape sequences from the provided text."""
+
+    text = ANSI_OSC8_RE.sub("", text)
+    return ANSI_CSI_RE.sub("", text)
+
+
+def ensure_text(cell: Cell) -> Text:
+    if isinstance(cell, Text):
+        return cell.copy()
+    return Text(str(cell))
+
+
+def get_zebra_style(name: str) -> Style:
+    candidate = ZEBRA_COLOR_MAP.get(name.lower(), name)
+    try:
+        return Style(bgcolor=candidate)
+    except (ColorParseError, ValueError):
+        fallback = ZEBRA_COLOR_MAP.get("black", "black")
+        return Style(bgcolor=fallback)
+
+
+def apply_line_style(line: Text, style: Style) -> Text:
+    styled = line.copy()
+    styled.stylize(style)
+    return styled
+
+
+def should_disable_color(no_color_flag: bool, force_color: bool) -> bool:
+    return no_color_flag or (not sys.stdout.isatty() and not force_color)
+
+
+def create_console(no_color: bool, force_color: bool) -> Console:
+    return Console(
+        force_terminal=True if force_color else None,
+        no_color=no_color,
+        color_system="auto",
+        highlight=False,
+    )
+
+GRAPHEME_RE = re.compile(r"\X")
+EMOJI_RE = re.compile(
+    r"(?:\p{Extended_Pictographic}\\x{FE0F}?(?:\\x{200D}\p{Extended_Pictographic}\\x{FE0F}?)*)(?:\s*)",
+    re.UNICODE,
+)
+
+
+def env_truthy(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    if value == "":
+        return True
+    return value.lower() not in {"0", "false", "no", "off"}
+
+
+def env_value(name: str, default: Optional[str] = None) -> Optional[str]:
+    value = os.environ.get(name)
+    return value if value is not None else default
+
+
+def remove_emojis(text: str) -> str:
+    return EMOJI_RE.sub("", text)
+
+
+def grapheme_clusters(text: str) -> List[str]:
+    return GRAPHEME_RE.findall(text)
+
+
+def _is_emoji_cluster(cluster: str) -> bool:
+    if "\u200d" in cluster or "\ufe0f" in cluster:
+        return True
+    return bool(re.search(r"\p{Extended_Pictographic}", cluster))
+
+
+def cluster_width(cluster: str) -> int:
+    width = wcwidth.wcswidth(cluster)
+    if width < 0:
+        width = 0
+    if _is_emoji_cluster(cluster) and width < 2:
+        return 2
+    return width
+
+
+def visible_width(value: Cell) -> int:
+    if isinstance(value, Text):
+        raw = value.plain
+    else:
+        raw = value
+    clean = strip_ansi(raw)
+    return sum(cluster_width(g) for g in grapheme_clusters(clean))
+
+
+def ellipsize(text: str, limit: int, where: str = "end", no_ellipsis: bool = False) -> str:
+    if limit <= 0:
+        return "" if not no_ellipsis else text
+    if no_ellipsis:
+        return text
+    if visible_width(text) <= limit:
+        return text
+    ellipsis = "…"
+    ellipsis_w = visible_width(ellipsis)
+    if where == "middle" and limit > ellipsis_w:
+        left_target = (limit - ellipsis_w) // 2
+        right_target = limit - ellipsis_w - left_target
+        clusters = grapheme_clusters(text)
+        left_part: List[str] = []
+        width = 0
+        for cluster in clusters:
+            c_w = cluster_width(cluster)
+            if width + c_w > left_target:
+                break
+            left_part.append(cluster)
+            width += c_w
+        right_part: List[str] = []
+        width = 0
+        for cluster in reversed(clusters):
+            c_w = cluster_width(cluster)
+            if width + c_w > right_target:
+                break
+            right_part.append(cluster)
+            width += c_w
+        right_part.reverse()
+        return "".join(left_part) + ellipsis + "".join(right_part)
+    else:
+        clusters = grapheme_clusters(text)
+        acc: List[str] = []
+        width = 0
+        for cluster in clusters:
+            c_w = cluster_width(cluster)
+            if width + c_w > limit - ellipsis_w:
+                break
+            acc.append(cluster)
+            width += c_w
+        return "".join(acc) + ellipsis
+
+
+def parse_headers(values: Sequence[str]) -> List[str]:
+    headers: List[str] = []
+    for value in values:
+        if value is None:
+            continue
+        parts = [part for part in value.split(",") if part]
+        headers.extend(parts)
+    return headers
+
+
+def uppercase_fields(values: Sequence[str]) -> List[str]:
+    return [value.upper() for value in values]
+
+
+def format_scalar(value: object) -> str:
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def format_structured_value(
+    value: object,
+    *,
+    max_length: int,
+    obj_max_length: int,
+    strip_newlines: bool,
+    no_ellipsis: bool,
+) -> str:
+    if isinstance(value, str):
+        result = ellipsize(value, max_length, no_ellipsis=no_ellipsis)
+    elif isinstance(value, list):
+        parts = [format_scalar(item) for item in value]
+        joined = ", ".join(parts)
+        result = ellipsize(joined, obj_max_length, where="middle", no_ellipsis=no_ellipsis)
+    elif isinstance(value, dict):
+        if not value:
+            result = ""
+        else:
+            obj_text = json.dumps(value, ensure_ascii=False, separators=(", ", ": "))
+            result = ellipsize(obj_text, obj_max_length, where="middle", no_ellipsis=no_ellipsis)
+    else:
+        result = format_scalar(value)
+    if strip_newlines:
+        result = result.replace("\n", " ")
+    return result
+
+
+def determine_keys(
+    records: Sequence[Mapping[str, object]], ignore_keys: Sequence[str]
+) -> List[str]:
+    keys: List[str] = []
+    seen = set()
+    ignored = set(ignore_keys)
+    for record in records:
+        for key in record.keys():
+            if key in ignored or key in seen:
+                continue
+            seen.add(key)
+            keys.append(key)
+    return keys
+
+
+@dataclass
+class StructuredInputOptions:
+    ignore_keys: List[str]
+    no_header: bool
+    max_length: int
+    obj_max_length: int
+    strip_newlines: bool
+    no_ellipsis: bool
+
+
+@dataclass
+class PrettyOptions:
+    custom_header: Optional[List[str]]
+    no_color: bool
+    no_header: bool
+    no_footer: bool
+    no_convert: bool
+    no_emoji: bool
+    empty_msg: Optional[str]
+    keep_escape_sequences: bool
+    allow_empty_cols: bool
+    zebra: bool
+    zebra_color: str = "black"
+
+
+def read_stdin_text() -> str:
+    return sys.stdin.read()
+
+
+class DetectionResult(NamedTuple):
+    format: str
+    parsed: Optional[object]
+
+
+def parse_structured_input(
+    data: str, fmt: str, *, fail_silently: bool = False
+) -> Optional[object]:
+    stripped = data.strip()
+    if not stripped:
+        if fail_silently:
+            return None
+        raise ValueError(f"No {fmt.upper()} input provided")
+
+    normalized_fmt = fmt.lower()
+    if normalized_fmt not in STRUCTURED_FORMATS:
+        if fail_silently:
+            return None
+        raise ValueError(f"Unsupported format: {fmt}")
+
+    try:
+        if normalized_fmt == "json":
+            parsed: object = json.loads(data)
+        elif normalized_fmt == "yaml":
+            parsed = yaml.safe_load(data)
+        elif normalized_fmt == "toml":
+            parsed = tomllib.loads(data)
+    except (json.JSONDecodeError, yaml.YAMLError, TOMLDecodeError) as exc:
+        if fail_silently:
+            return None
+        raise ValueError(f"Failed to parse {normalized_fmt.upper()}: {exc}") from exc
+
+    if parsed is None:
+        return []
+    if isinstance(parsed, (list, dict)):
+        return parsed
+    if fail_silently:
+        return None
+    raise ValueError(f"{normalized_fmt.upper()} input must be an object or an array of objects")
+
+
+def convert_structured_data(
+    parsed: object, options: StructuredInputOptions, *, source: str
+) -> Tuple[List[str], List[List[str]]]:
+    if isinstance(parsed, MappingABC):
+        records: List[Mapping[str, object]] = [parsed]  # type: ignore[list-item]
+    elif isinstance(parsed, list):
+        records = []
+        for item in parsed:
+            if isinstance(item, MappingABC):
+                records.append(item)  # type: ignore[list-item]
+            else:
+                raise ValueError(f"{source} array must contain objects to convert to TSV")
+    else:
+        raise ValueError(f"{source} input must be an object or an array of objects")
+
+    keys = determine_keys(records, options.ignore_keys)
+    if not keys:
+        if not records:
+            return [], []
+        raise ValueError(f"Failed to extract keys from {source} data")
+
+    rows: List[List[str]] = []
+    for record in records:
+        row: List[str] = []
+        for key in keys:
+            value = record.get(key)
+            formatted = format_structured_value(
+                value,
+                max_length=options.max_length,
+                obj_max_length=options.obj_max_length,
+                strip_newlines=options.strip_newlines,
+                no_ellipsis=options.no_ellipsis,
+            )
+            row.append(formatted)
+        rows.append(row)
+
+    header_fields = [] if options.no_header else uppercase_fields(keys)
+    return header_fields, rows
+
+
+def detect_input_format(data: str, *, forced: Optional[str] = None) -> DetectionResult:
+    if forced and forced.lower() != "auto":
+        fmt = forced.lower()
+        if fmt == "tsv":
+            return DetectionResult("tsv", None)
+        if fmt in STRUCTURED_FORMATS:
+            parsed = parse_structured_input(data, fmt, fail_silently=False)
+            return DetectionResult(fmt, parsed)
+        raise ValueError(f"Unknown format: {forced}")
+
+    if not data:
+        return DetectionResult("tsv", None)
+
+    stripped = data.lstrip()
+    if not stripped:
+        return DetectionResult("tsv", None)
+
+    if "\t" in data:
+        return DetectionResult("tsv", None)
+
+    if stripped[0] in "{[":
+        parsed = parse_structured_input(data, "json", fail_silently=True)
+        if parsed is not None:
+            return DetectionResult("json", parsed)
+
+    parsed = parse_structured_input(data, "toml", fail_silently=True)
+    if parsed is not None:
+        return DetectionResult("toml", parsed)
+
+    parsed = parse_structured_input(data, "yaml", fail_silently=True)
+    if parsed is not None:
+        return DetectionResult("yaml", parsed)
+
+    return DetectionResult("tsv", None)
+
+
+def header_to_text(fields: Sequence[str], bold: bool = False) -> Optional[Text]:
+    if not fields:
+        return None
+    header = "\t".join(field.upper() for field in fields)
+    if bold:
+        return Text(header, style=HEADER_STYLE)
+    return Text(header)
+
+
+def align_rows(rows: List[List[Cell]], separator: str = "  ") -> List[Text]:
+    if not rows:
+        return []
+    num_cols = max(len(row) for row in rows)
+    widths = [0] * num_cols
+    for row in rows:
+        for idx in range(num_cols):
+            value: Cell = row[idx] if idx < len(row) else ""
+            width = visible_width(value)
+            if width > widths[idx]:
+                widths[idx] = width
+    aligned_lines: List[Text] = []
+    for row in rows:
+        line = Text()
+        for idx in range(num_cols):
+            value = row[idx] if idx < len(row) else ""
+            cell_width = visible_width(value)
+            pad = widths[idx] - cell_width
+            text_cell = ensure_text(value)
+            if pad > 0:
+                text_cell.append(" " * pad)
+            if idx:
+                line.append(separator)
+            line.append_text(text_cell)
+        stripped = line.rstrip()
+        aligned_lines.append(stripped if stripped is not None else line)
+    return aligned_lines
+
+
+def apply_terms_highlighting(
+    rows: List[List[str]],
+    *,
+    allow_empty_cols: bool,
+    verbatim: bool,
+    no_color: bool,
+    na_label: str = "N/A",
+) -> List[List[Cell]]:
+    if no_color:
+        return [list(row) for row in rows]
+
+    na_terms = [] if verbatim else ["n/a", "none", "null", "undefined", "-", "[]"]
+    if not allow_empty_cols and not verbatim:
+        na_terms.append("")
+    na_terms_set = {term.lower() for term in na_terms}
+    red_terms = {"false", "crashloopbackoff", "imagepullbackoff"}
+
+    highlighted: List[List[Cell]] = []
+    for row in rows:
+        new_row: List[Cell] = []
+        for value in row:
+            lower = value.lower()
+            if lower in na_terms_set:
+                new_row.append(Text(na_label, style=NA_STYLE))
+            elif lower in red_terms:
+                text = ensure_text(value)
+                text.stylize(RED_STYLE)
+                new_row.append(text)
+            else:
+                new_row.append(value)
+        highlighted.append(new_row)
+    return highlighted
+
+
+def colorize_columns(
+    rows: List[List[Cell]],
+    *,
+    ignore_header: bool,
+    ignore_footer: bool,
+    no_color: bool,
+) -> List[List[Cell]]:
+    if no_color:
+        return [list(row) for row in rows]
+
+    colored: List[List[Cell]] = []
+    total = len(rows)
+    for idx, row in enumerate(rows):
+        if (ignore_header and idx == 0) or (ignore_footer and idx == total - 1):
+            colored.append([ensure_text(value) for value in row])
+            continue
+        colored_row: List[Cell] = []
+        for col_index, value in enumerate(row):
+            text_cell = ensure_text(value)
+            style = COLUMN_STYLES[col_index % len(COLUMN_STYLES)]
+            text_cell.stylize(style)
+            colored_row.append(text_cell)
+        colored.append(colored_row)
+    return colored
+
+
+def zebra_lines(
+    lines: List[Text],
+    *,
+    color: str,
+    ignore_header: bool,
+    ignore_footer: bool,
+) -> List[Text]:
+    if not lines:
+        return []
+
+    zebra_style = get_zebra_style(color)
+    start = 1 if ignore_header else 0
+    end = len(lines) - 1 if ignore_footer else len(lines)
+
+    result: List[Text] = []
+    zebra_index = 0
+    for idx, line in enumerate(lines):
+        if idx < start or idx >= end:
+            result.append(line.copy())
+            continue
+        zebra_line = line.copy()
+        if zebra_index % 2 == 1:
+            zebra_line.stylize(zebra_style)
+        result.append(zebra_line)
+        zebra_index += 1
+    return result
+
+
+def render_table(
+    header_row: Optional[List[str]],
+    rows: List[List[str]],
+    options: PrettyOptions,
+    *,
+    no_color: bool,
+) -> List[Text]:
+    table_rows: List[List[Cell]] = []
+    ignore_header = False
+    if header_row:
+        table_rows.append(list(header_row))
+        ignore_header = True
+
+    table_rows.extend([list(row) for row in rows])
+
+    ignore_footer = False
+    if header_row and not options.no_footer and len(rows) > 10:
+        table_rows.append(list(header_row))
+        ignore_footer = True
+
+    verbatim = env_truthy("VERBATIM", False)
+    start = 1 if ignore_header else 0
+    end = len(table_rows) - 1 if ignore_footer else len(table_rows)
+    data_portion = [list(row) for row in table_rows[start:end]]
+    highlighted = apply_terms_highlighting(
+        data_portion,
+        allow_empty_cols=options.allow_empty_cols,
+        verbatim=verbatim,
+        no_color=no_color,
+    )
+    if ignore_header:
+        highlighted = [list(table_rows[0])] + highlighted
+    if ignore_footer:
+        highlighted.append(list(table_rows[-1]))
+
+    colored = colorize_columns(
+        highlighted,
+        ignore_header=ignore_header,
+        ignore_footer=ignore_footer,
+        no_color=no_color,
+    )
+
+    aligned = align_rows(colored)
+
+    if options.zebra and not no_color:
+        aligned = zebra_lines(
+            aligned,
+            color=options.zebra_color,
+            ignore_header=ignore_header,
+            ignore_footer=ignore_footer,
+        )
+
+    if ignore_header and aligned:
+        aligned[0] = apply_line_style(aligned[0], HEADER_STYLE)
+        if ignore_footer:
+            aligned[-1] = apply_line_style(aligned[-1], HEADER_STYLE)
+
+    return aligned
+
+
+def slice_aligned_line(line: str, boundaries: Sequence[Tuple[int, int]]) -> List[str]:
+    if not boundaries:
+        return [line.rstrip()]
+
+    padded = line
+    final_end = boundaries[-1][1]
+    if len(padded) < final_end:
+        padded = padded.ljust(final_end)
+
+    values: List[str] = []
+    cursor = 0
+    for start, end in boundaries:
+        segment = padded[cursor:start] if start <= len(padded) else padded[cursor:]
+        values.append(segment.rstrip())
+        cursor = end if end <= len(padded) else len(padded)
+    values.append(padded[cursor:].rstrip())
+    return values
+
+
+def collect_boundaries(line: str) -> List[Tuple[int, int]]:
+    stripped = line.rstrip()
+    if not stripped:
+        return []
+
+    matches: List[Tuple[int, int]] = []
+    for match in MULTISPACE_BOUNDARY_RE.finditer(stripped):
+        start, end = match.span()
+        if start == 0 or end >= len(stripped):
+            continue
+        left_char = stripped[start - 1]
+        right_char = stripped[end] if end < len(stripped) else ""
+        if left_char.isspace() or not right_char or right_char.isspace():
+            continue
+        matches.append((start, end))
+    return matches
+
+
+def maybe_restore_aligned_columns(
+    header_row: Optional[List[str]],
+    rows: List[List[str]],
+    header_line: Optional[str],
+    raw_lines: Sequence[str],
+) -> Tuple[Optional[List[str]], List[List[str]]]:
+    if rows:
+        if any(len(row) != 1 for row in rows):
+            return header_row, rows
+    else:
+        if not header_line or "\t" in header_line:
+            return header_row, rows
+    if header_row and len(header_row) > 1:
+        return header_row, rows
+    if not raw_lines and not header_line:
+        return header_row, rows
+
+    if header_line and "\t" in header_line:
+        return header_row, rows
+    if any("\t" in line for line in raw_lines):
+        return header_row, rows
+
+    header_boundaries = collect_boundaries(header_line) if header_line else None
+    boundary_lists: List[List[Tuple[int, int]]] = []
+    data_boundary_lists: List[List[Tuple[int, int]]] = []
+
+    if header_boundaries:
+        boundary_lists.append(header_boundaries)
+    for line in raw_lines:
+        boundaries = collect_boundaries(line)
+        if boundaries:
+            boundary_lists.append(boundaries)
+            data_boundary_lists.append(boundaries)
+
+    if not boundary_lists:
+        return header_row, rows
+    if not header_boundaries and len(data_boundary_lists) < 2:
+        return header_row, rows
+
+    base = boundary_lists[0]
+    if not base:
+        return header_row, rows
+
+    num_boundaries = len(base)
+    if num_boundaries == 0:
+        return header_row, rows
+
+    max_starts = [start for start, _ in base]
+    max_ends = [end for _, end in base]
+
+    for boundaries in boundary_lists[1:]:
+        if len(boundaries) != num_boundaries:
+            continue
+        for idx, (start, end) in enumerate(boundaries):
+            if start > max_starts[idx]:
+                max_starts[idx] = start
+            if end > max_ends[idx]:
+                max_ends[idx] = end
+
+    merged_boundaries = [
+        (max_starts[idx], max_ends[idx]) for idx in range(num_boundaries)
+    ]
+
+    expected_columns = num_boundaries + 1
+    normalized_rows: List[List[str]] = []
+    for raw_line in raw_lines:
+        stripped_line = raw_line.rstrip()
+        if not stripped_line:
+            normalized_rows.append([""] * expected_columns)
+            continue
+        values = slice_aligned_line(stripped_line, merged_boundaries)
+        if len(values) != expected_columns:
+            return header_row, rows
+        normalized_rows.append(values)
+
+    new_header = header_row
+    if header_line:
+        header_values = [
+            cell.strip()
+            for cell in slice_aligned_line(header_line.rstrip(), merged_boundaries)
+        ]
+        if len(header_values) == expected_columns and any(header_values):
+            new_header = header_values
+
+    return new_header, normalized_rows
+
+
+def extract_tsv_rows(
+    data: str,
+    options: PrettyOptions,
+    *,
+    sanitize: bool,
+    for_display: bool,
+) -> Tuple[Optional[List[str]], List[List[str]]]:
+    working_data = data
+    if sanitize:
+        if not options.keep_escape_sequences:
+            working_data = strip_ansi(working_data)
+        if options.no_emoji:
+            working_data = remove_emojis(working_data)
+
+    if not working_data.strip():
+        return None, []
+
+    lines = working_data.splitlines()
+    header_row: Optional[List[str]] = None
+    header_line: Optional[str] = None
+
+    if options.custom_header:
+        header_row = list(options.custom_header)
+        data_lines = list(lines)
+    elif not options.no_header and lines:
+        header_line = lines[0]
+        data_lines = list(lines[1:])
+        header_row = header_line.split("\t")
+    else:
+        data_lines = list(lines)
+
+    working_lines = list(data_lines)
+    raw_row_lines = [line for line in data_lines if line]
+    stdout_is_tty = sys.stdout.isatty()
+
+    attempt_alignment = (
+        for_display and stdout_is_tty and not options.no_convert
+    )
+    if attempt_alignment:
+        header_has_tabs = bool(header_line and "\t" in header_line)
+        data_has_tabs = any("\t" in line for line in raw_row_lines)
+        if not header_has_tabs and not data_has_tabs:
+            detection_header = (
+                header_row if header_row is None or len(header_row) <= 1 else None
+            )
+            candidate_header, candidate_rows = maybe_restore_aligned_columns(
+                detection_header,
+                [[line] for line in raw_row_lines],
+                header_line,
+                raw_row_lines,
+            )
+            header_became_multi = (
+                candidate_header is not None
+                and len(candidate_header) > 1
+                and (header_row is None or len(header_row) <= 1)
+            )
+            multi_col_rows = any(len(row) > 1 for row in candidate_rows)
+            if multi_col_rows or header_became_multi:
+                final_header = (
+                    header_row
+                    if header_row and len(header_row) > 1
+                    else candidate_header
+                )
+                return final_header, candidate_rows
+
+    if (
+        for_display
+        and stdout_is_tty
+        and not options.no_convert
+        and all("\t" not in line for line in working_lines)
+    ):
+        working_lines = ["\t".join(line.split()) for line in working_lines]
+
+    rows = [line.split("\t") for line in working_lines if line]
+    header_row, rows = maybe_restore_aligned_columns(
+        header_row,
+        rows,
+        header_line,
+        raw_row_lines,
+    )
+    return header_row, rows
+
+
+def tsv_pretty(
+    data: str,
+    options: PrettyOptions,
+    *,
+    no_color: bool,
+) -> Tuple[List[Text], bool]:
+    header_row, rows = extract_tsv_rows(
+        data,
+        options,
+        sanitize=True,
+        for_display=True,
+    )
+
+    table_lines = render_table(
+        header_row,
+        rows,
+        options,
+        no_color=no_color,
+    )
+
+    is_empty = len(rows) == 0
+    return table_lines, is_empty
+
+
+def command_header(args: argparse.Namespace) -> None:
+    text = header_to_text(args.fields, bold=args.bold)
+    if text is None:
+        return
+    force_color = env_truthy("FORCE_COLOR", False)
+    no_color_flag = should_disable_color(False, force_color)
+    console = create_console(no_color_flag, force_color)
+    console.print(text, overflow="ignore", crop=False, no_wrap=True)
+
+
+def table_to_structured_data(
+    header_row: Optional[List[str]], rows: List[List[str]]
+) -> object:
+    if not rows:
+        return []
+
+    if header_row:
+        width = len(header_row)
+        records: List[Mapping[str, str]] = []
+        for row in rows:
+            record = {
+                header_row[idx]: row[idx] if idx < len(row) else ""
+                for idx in range(width)
+            }
+            records.append(record)
+        return records
+
+    return [list(row) for row in rows]
+
+
+def dump_structured_output(data: object, fmt: str) -> str:
+    normalized = fmt.lower()
+    if normalized == "json":
+        return json.dumps(data, indent=2, ensure_ascii=False)
+    if normalized == "yaml":
+        return yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+    if normalized == "toml":
+        if isinstance(data, list):
+            payload: Mapping[str, object] = {"row": data}
+        elif isinstance(data, MappingABC):
+            payload = data
+        else:
+            payload = {"value": data}
+        return tomli_w.dumps(payload)
+    raise ValueError(f"Unsupported output format: {fmt}")
+
+
+def build_structured_options(args: argparse.Namespace) -> StructuredInputOptions:
+    ignore = args.ignore or []
+    no_header = args.no_header
+    max_length = args.max_length
+    obj_max_length = args.object_max_length
+    strip_newlines = not args.no_strip_newlines
+    no_ellipsis = args.no_ellipsis
+    return StructuredInputOptions(
+        ignore_keys=ignore,
+        no_header=no_header,
+        max_length=max_length,
+        obj_max_length=obj_max_length,
+        strip_newlines=strip_newlines,
+        no_ellipsis=no_ellipsis,
+    )
+
+
+def build_pretty_options(
+    args: argparse.Namespace,
+    defaults: dict,
+    *,
+    force_keep_escape_sequences: bool = False,
+) -> PrettyOptions:
+    header_values = (
+        parse_headers(args.headers)
+        if args.headers
+        else list(defaults.get("headers", []))
+    )
+    custom_header = uppercase_fields(header_values) if header_values else None
+    empty_msg = args.empty_msg if args.empty_msg is not None else defaults.get("empty_msg")
+    return PrettyOptions(
+        custom_header=custom_header,
+        no_color=args.no_color,
+        no_header=args.no_header,
+        no_footer=args.no_footer,
+        no_convert=args.no_convert,
+        no_emoji=args.no_emoji,
+        empty_msg=empty_msg,
+        keep_escape_sequences=force_keep_escape_sequences or args.keep_escape_sequences,
+        allow_empty_cols=args.allow_empty_cols,
+        zebra=args.zebra,
+        zebra_color=args.zebra_color,
+    )
+
+
+
+
+def command_pretty(args: argparse.Namespace, defaults: dict) -> None:
+    data = read_stdin_text()
+    try:
+        forced_format = getattr(args, "input_format", None)
+        detection = detect_input_format(data, forced=forced_format)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
+
+    output_value = getattr(args, "output_format", defaults.get("output_format", "table"))
+    normalized_output = (output_value or "table").lower()
+
+    force_color = env_truthy("FORCE_COLOR", False)
+
+    pretty_options = build_pretty_options(
+        args,
+        defaults,
+        force_keep_escape_sequences=detection.format != "tsv",
+    )
+
+    if normalized_output == "table":
+        if detection.format == "tsv":
+            no_color_flag = should_disable_color(pretty_options.no_color, force_color)
+            console = create_console(no_color_flag, force_color)
+            header_row, rows = extract_tsv_rows(
+                data,
+                pretty_options,
+                sanitize=True,
+                for_display=True,
+            )
+            table_lines = render_table(
+                header_row,
+                rows,
+                pretty_options,
+                no_color=no_color_flag,
+            )
+            is_empty = len(rows) == 0
+            for line in table_lines:
+                console.print(line, overflow="ignore", crop=False, no_wrap=True)
+            if is_empty and pretty_options.empty_msg:
+                if no_color_flag:
+                    console.print(pretty_options.empty_msg)
+                else:
+                    console.print(Text(pretty_options.empty_msg, style=BOLD_YELLOW_STYLE))
+            return
+
+        structured_options = build_structured_options(args)
+        no_color_flag = should_disable_color(pretty_options.no_color, force_color)
+        console = create_console(no_color_flag, force_color)
+
+        parsed = detection.parsed
+        if parsed is None:
+            try:
+                parsed = parse_structured_input(data, detection.format)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                sys.exit(1)
+
+        if isinstance(parsed, list) and not parsed or (
+            isinstance(parsed, MappingABC) and not parsed
+        ):
+            if pretty_options.empty_msg:
+                if no_color_flag:
+                    console.print(pretty_options.empty_msg)
+                else:
+                    console.print(Text(pretty_options.empty_msg, style=BOLD_YELLOW_STYLE))
+                return
+            print(
+                f"tsvtool pretty: empty {detection.format} data received; consider using --empty-msg",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        try:
+            header_fields, rows = convert_structured_data(
+                parsed, structured_options, source=detection.format.upper()
+            )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            sys.exit(1)
+
+        header_row = pretty_options.custom_header or (header_fields or None)
+        table_lines = render_table(
+            header_row,
+            rows,
+            pretty_options,
+            no_color=no_color_flag,
+        )
+        for line in table_lines:
+            console.print(line, overflow="ignore", crop=False, no_wrap=True)
+        if not rows and pretty_options.empty_msg:
+            if no_color_flag:
+                console.print(pretty_options.empty_msg)
+            else:
+                console.print(Text(pretty_options.empty_msg, style=BOLD_YELLOW_STYLE))
+        return
+
+    if normalized_output in STRUCTURED_FORMATS:
+        if detection.format == "tsv":
+            header_row, rows = extract_tsv_rows(
+                data,
+                pretty_options,
+                sanitize=False,
+                for_display=False,
+            )
+            structured_data = table_to_structured_data(header_row, rows)
+        else:
+            structured_data = detection.parsed
+            if structured_data is None:
+                try:
+                    structured_data = parse_structured_input(data, detection.format)
+                except ValueError as exc:
+                    print(str(exc), file=sys.stderr)
+                    sys.exit(1)
+        try:
+            text = dump_structured_output(structured_data, normalized_output)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            sys.exit(1)
+        if text and not text.endswith("\n"):
+            text += "\n"
+        sys.stdout.write(text)
+        return
+
+    if normalized_output == "tsv":
+        if detection.format == "tsv":
+            if data:
+                sys.stdout.write(data)
+            return
+
+        structured_options = build_structured_options(args)
+        parsed = detection.parsed
+        if parsed is None:
+            try:
+                parsed = parse_structured_input(data, detection.format)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                sys.exit(1)
+        try:
+            header_fields, rows = convert_structured_data(
+                parsed, structured_options, source=detection.format.upper()
+            )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            sys.exit(1)
+        if header_fields:
+            sys.stdout.write("\t".join(header_fields) + "\n")
+        for row in rows:
+            sys.stdout.write("\t".join(row) + "\n")
+        return
+
+    print(f"Unsupported output format: {output_value}", file=sys.stderr)
+    sys.exit(1)
+
+
+def add_structured_input_arguments(
+    parser: argparse.ArgumentParser,
+    defaults: dict,
+    *,
+    include_header_option: bool = True,
+    include_strip_short_option: bool = True,
+    include_ignore_short_option: bool = True,
+    include_input_format_option: bool = False,
+) -> None:
+    if include_input_format_option:
+        parser.add_argument(
+            "-i",
+            "--input-format",
+            choices=["json", "yaml", "toml"],
+            default=defaults.get("input_format", "json"),
+            help="Structured input format",
+        )
+    parser.add_argument(
+        "-I",
+        "--ignore",
+        dest="ignore",
+        action="append",
+        help="Key to ignore from the structured payload (repeatable)",
+    )
+    if include_ignore_short_option:
+        parser.add_argument(
+            "-k",
+            "--ignore-key",
+            dest="ignore",
+            action="append",
+            help=argparse.SUPPRESS,
+        )
+    else:
+        parser.add_argument(
+            "--ignore-key",
+            dest="ignore",
+            action="append",
+            help=argparse.SUPPRESS,
+        )
+    if include_header_option:
+        parser.add_argument(
+            "-H",
+            "--no-header",
+            action="store_true",
+            default=defaults.get("no_header", False),
+            help="Do not include a header row",
+        )
+    else:
+        parser.set_defaults(no_header=defaults.get("no_header", False))
+    parser.add_argument(
+        "-m",
+        "--max-length",
+        type=int,
+        default=defaults.get("max_length", 80),
+        help="Maximum length for string fields",
+    )
+    parser.add_argument(
+        "-M",
+        "--object-max-length",
+        type=int,
+        default=defaults.get("obj_max_length", 40),
+        help="Maximum length for object/array representations",
+    )
+    if include_strip_short_option:
+        parser.add_argument(
+            "-N",
+            "--no-strip-newlines",
+            action="store_true",
+            default=defaults.get("no_strip_newlines", False),
+            help="Keep embedded newlines in values",
+        )
+    else:
+        parser.add_argument(
+            "--no-strip-newlines",
+            "--no-strip-nl",
+            dest="no_strip_newlines",
+            action="store_true",
+            default=defaults.get("no_strip_newlines", False),
+            help="Keep embedded newlines in values",
+        )
+    parser.add_argument(
+        "-w",
+        "--no-ellipsis",
+        action="store_true",
+        default=defaults.get("no_ellipsis", False),
+        help="Do not shorten long values",
+    )
+
+
+def add_pretty_arguments(
+    parser: argparse.ArgumentParser,
+    defaults: dict,
+    *,
+    include_keep_short_option: bool = True,
+    include_input_option: bool = True,
+) -> None:
+    if include_input_option:
+        parser.add_argument(
+            "-i",
+            "--input-format",
+            dest="input_format",
+            choices=["auto", "tsv", "json", "yaml", "toml"],
+            default=defaults.get("input_format", "auto"),
+            help="Input format to expect (defaults to auto detection)",
+        )
+        parser.add_argument(
+            "--format",
+            dest="input_format",
+            choices=["auto", "tsv", "json", "yaml", "toml"],
+            help=argparse.SUPPRESS,
+        )
+    else:
+        parser.set_defaults(input_format=defaults.get("input_format", "auto"))
+    parser.add_argument(
+        "-o",
+        "--output-format",
+        dest="output_format",
+        choices=["table", "tsv", "json", "yaml", "toml"],
+        default=defaults.get("output_format", "table"),
+        help="Output format (table, tsv, json, yaml, toml)",
+    )
+    parser.add_argument(
+        "--output",
+        dest="output_format",
+        choices=["table", "tsv", "json", "yaml", "toml"],
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--header",
+        dest="headers",
+        action="append",
+        help="Override header columns (comma-separated)",
+    )
+    parser.add_argument(
+        "--headers",
+        dest="headers",
+        action="append",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "-n",
+        "--no-color",
+        action="store_true",
+        default=defaults.get("no_color", False),
+        help="Disable colorized output",
+    )
+    parser.add_argument(
+        "-H",
+        "--no-header",
+        action="store_true",
+        default=defaults.get("no_header", False),
+        help="Treat input as having no header row",
+    )
+    parser.add_argument(
+        "-F",
+        "--no-footer",
+        action="store_true",
+        default=defaults.get("no_footer", False),
+        help="Do not append a footer row",
+    )
+    parser.add_argument(
+        "-N",
+        "--no-convert",
+        action="store_true",
+        default=defaults.get("no_convert", False),
+        help="Do not convert whitespace-separated data to TSV",
+    )
+    parser.add_argument(
+        "-E",
+        "--allow-empty",
+        dest="allow_empty_cols",
+        action="store_true",
+        default=defaults.get("allow_empty_cols", False),
+        help="Allow empty columns (do not mark them as N/A)",
+    )
+    parser.add_argument(
+        "-e",
+        "--empty-msg",
+        dest="empty_msg",
+        default=defaults.get("empty_msg"),
+        help="Message to display when there is no data",
+    )
+    if include_keep_short_option:
+        parser.add_argument(
+            "-k",
+            "--keep",
+            "--keep-escape-sequences",
+            dest="keep_escape_sequences",
+            action="store_true",
+            default=defaults.get("keep_escape_sequences", False),
+            help="Preserve existing ANSI escape sequences",
+        )
+    else:
+        parser.add_argument(
+            "--keep",
+            "--keep-escape-sequences",
+            dest="keep_escape_sequences",
+            action="store_true",
+            default=defaults.get("keep_escape_sequences", False),
+            help="Preserve existing ANSI escape sequences",
+        )
+    parser.add_argument(
+        "-z",
+        "--zebra",
+        action="store_true",
+        default=defaults.get("zebra", False),
+        help="Apply zebra striping to rows",
+    )
+    parser.add_argument(
+        "--zebra-color",
+        dest="zebra_color",
+        default=defaults.get("zebra_color", "black"),
+        help="Background color to use for zebra rows",
+    )
+    parser.add_argument(
+        "--no-emoji",
+        dest="no_emoji",
+        action="store_true",
+        default=defaults.get("no_emoji", False),
+        help="Remove emoji characters before rendering",
+    )
+
+
+def load_default_structured_options() -> dict:
+    no_ellipsis_env = env_value("VERBATIM") or env_value("WIDE") or env_value("NO_ELLIPSIS")
+    input_format = (env_value("INPUT_FORMAT") or "json").lower()
+    if input_format not in {"json", "yaml", "toml"}:
+        input_format = "json"
+    return {
+        "no_header": env_truthy("NO_HEADER", False),
+        "max_length": int(env_value("MAX_LENGTH", "80")),
+        "obj_max_length": int(env_value("OBJ_MAX_LENGTH", "40")),
+        "no_strip_newlines": env_truthy("NO_STRIP_NL", False) or env_truthy("VERBATIM", False),
+        "no_ellipsis": bool(no_ellipsis_env),
+        "input_format": input_format,
+    }
+
+
+def load_default_pretty_options() -> dict:
+    headers_env = env_value("HEADERS")
+    headers = parse_headers([headers_env]) if headers_env else []
+    format_choice = (env_value("INPUT_FORMAT") or env_value("FORMAT") or "auto").lower()
+    if format_choice not in {"auto", "tsv", "json", "yaml", "toml"}:
+        format_choice = "auto"
+    output_choice = (
+        env_value("OUTPUT_FORMAT") or env_value("OUT_FORMAT") or "table"
+    ).lower()
+    if output_choice not in {"table", "tsv", "json", "yaml", "toml"}:
+        output_choice = "table"
+    return {
+        "headers": headers,
+        "no_color": env_truthy("NO_COLOR", False),
+        "no_header": env_truthy("NO_HEADER", False),
+        "no_footer": env_truthy("NO_FOOTER", False),
+        "no_convert": env_truthy("NO_CONVERT", False),
+        "no_emoji": env_truthy("NO_EMOJI", False),
+        "empty_msg": env_value("EMPTY_MSG", "No data to display"),
+        "keep_escape_sequences": env_truthy("KEEP_ESCAPE_SEQUENCES", False),
+        "allow_empty_cols": env_truthy("ALLOW_EMPTY", False),
+        "zebra": env_truthy("ZEBRA", False),
+        "zebra_color": env_value("ZEBRA_COLOR", "black"),
+        "input_format": format_choice,
+        "output_format": output_choice,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="tsvtool",
+        description="TSV/JSON/YAML/TOML pretty-print utilities",
+        formatter_class=RichHelpFormatter
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    header_parser = subparsers.add_parser(
+        "header",
+        help="Render a TSV header",
+        formatter_class=RichHelpFormatter
+    )
+    header_parser.add_argument("fields", nargs="+", help="Header fields")
+    header_parser.add_argument("--bold", action="store_true", help="Render header in bold")
+    header_parser.set_defaults(func=command_header)
+
+    structured_defaults = load_default_structured_options()
+
+    pretty_defaults = load_default_pretty_options()
+    pretty_parser = subparsers.add_parser(
+        "pretty",
+        help="Pretty-print or convert tabular data with automatic format detection",
+        formatter_class=RichHelpFormatter
+    )
+    add_structured_input_arguments(
+        pretty_parser,
+        structured_defaults,
+        include_header_option=False,
+        include_strip_short_option=False,
+        include_ignore_short_option=False,
+    )
+    add_pretty_arguments(pretty_parser, pretty_defaults)
+    pretty_parser.set_defaults(
+        func=lambda args, defaults=pretty_defaults: command_pretty(args, defaults)
+    )
+
+    argv = sys.argv[1:]
+    subcommand_names = set(subparsers.choices)
+
+    if not argv:
+        default_args = pretty_parser.parse_args(argv)
+        default_args.func(default_args)
+        return
+
+    if argv[0] in {"-h", "--help"}:
+        parser.print_help()
+        return
+
+    if argv[0] not in subcommand_names:
+        default_args = pretty_parser.parse_args(argv)
+        default_args.func(default_args)
+        return
+
+    args = parser.parse_args(argv)
+
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
