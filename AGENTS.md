@@ -43,3 +43,7 @@ the same change. Don't let it drift from `--help`.
   `python3Packages.<name>` to the `withPackages` list in the same change, or
   the Nix build will still succeed (imports aren't checked at build time)
   but fail at runtime.
+
+## Shared CI
+
+- Before changing GitHub Actions, inspect the current guidance in `pschmitt/ci-workflows`. Use `@main` in every `uses:` reference to a shared workflow or action.
