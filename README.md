@@ -1,5 +1,7 @@
 # tsvtool
 
+[![circus](https://build.brkn.lol/badge/tsvtool.svg)](https://build.brkn.lol/badge/tsvtool)
+
 Pretty-print and convert tabular data (TSV, JSON, YAML, TOML) on the command
 line, with sensible auto-detection, per-column colors, and clean table
 output -- built for piping into, out of, or between shell scripts.
